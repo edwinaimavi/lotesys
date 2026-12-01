@@ -11,9 +11,12 @@ class ApisPeruService
 
     protected ?string $token = null;
 
-    public function __construct()
+    protected InvoiceArtifactService $artifactService;
+
+    public function __construct(?InvoiceArtifactService $artifactService = null)
     {
         $this->baseUrl = 'https://facturacion.apisperu.com/api/v1';
+        $this->artifactService = $artifactService ?? new InvoiceArtifactService();
     }
 
     /*
@@ -62,6 +65,18 @@ class ApisPeruService
 
         return Http::withToken($this->token)
             ->acceptJson();
+    }
+
+    protected function binaryClient(string $accept)
+    {
+        if (!$this->token) {
+            throw new Exception(
+                'No se ha seleccionado un token APISPERU para la empresa emisora.'
+            );
+        }
+
+        return Http::withToken($this->token)
+            ->accept($accept);
     }
 
     /*
@@ -369,24 +384,56 @@ class ApisPeruService
     */
     public function getInvoicePdf(array $payload): array
     {
+        $endpoint = "{$this->baseUrl}/invoice/pdf";
+
         try {
 
-            $response = $this->client()
-                ->post("{$this->baseUrl}/invoice/pdf", $payload);
+            $response = $this->binaryClient('application/pdf')
+                ->post($endpoint, $payload);
+
+            $body = $response->body();
+            $contentType = $response->header('Content-Type');
+            $size = strlen($body);
 
             if (!$response->successful()) {
-                throw new Exception('Error APISPERU PDF: ' . $response->body());
+                return [
+                    'success' => false,
+                    'message' => 'APISPERU no pudo generar el PDF.',
+                    'endpoint' => $endpoint,
+                    'http_status' => $response->status(),
+                    'content_type' => $contentType,
+                    'size' => $size,
+                ];
+            }
+
+            if (! $this->artifactService->isValidPdfBinary($body)) {
+                return [
+                    'success' => false,
+                    'message' => 'APISPERU respondió sin un PDF válido.',
+                    'endpoint' => $endpoint,
+                    'http_status' => $response->status(),
+                    'content_type' => $contentType,
+                    'size' => $size,
+                ];
             }
 
             return [
                 'success' => true,
-                'data' => $response->body(),
+                'data' => $body,
+                'endpoint' => $endpoint,
+                'http_status' => $response->status(),
+                'content_type' => $contentType,
+                'size' => $size,
             ];
         } catch (Exception $e) {
 
             return [
                 'success' => false,
                 'message' => $e->getMessage(),
+                'endpoint' => $endpoint,
+                'http_status' => null,
+                'content_type' => null,
+                'size' => null,
             ];
         }
     }

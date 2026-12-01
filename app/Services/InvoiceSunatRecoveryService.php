@@ -16,8 +16,120 @@ class InvoiceSunatRecoveryService
 
     private const RETRYABLE_HTTP_STATUS = [408, 425, 429, 500, 502, 503, 504];
 
-    public function __construct(private ApisPeruService $apisPeru)
+    private InvoiceArtifactService $artifactService;
+
+    public function __construct(
+        private ApisPeruService $apisPeru,
+        ?InvoiceArtifactService $artifactService = null
+    ) {
+        $this->artifactService = $artifactService ?? new InvoiceArtifactService();
+    }
+
+    /**
+     * Recupera únicamente el artefacto PDF de un CPE ya aceptado.
+     * Este flujo nunca consulta estado ni llama a /invoice/send.
+     */
+    public function recoverPdfArtifact(Invoice $invoice, ?int $userId = null): array
     {
+        if (app()->environment('local')) {
+            return [
+                'success' => false,
+                'status' => 'environment_blocked',
+                'message' => 'La recuperación real de PDFs está bloqueada en entorno local.',
+            ];
+        }
+
+        $invoice->refresh();
+        $invoice->loadMissing('company');
+
+        if ($invoice->sunat_status !== 'accepted'
+            || ! in_array($invoice->document_type, ['receipt', 'invoice'], true)) {
+            return [
+                'success' => false,
+                'status' => 'not_applicable',
+                'message' => 'Solo se puede recuperar el PDF de una boleta o factura aceptada.',
+            ];
+        }
+
+        if (! $invoice->company) {
+            return [
+                'success' => false,
+                'status' => 'configuration_error',
+                'message' => 'El comprobante no tiene empresa emisora asociada.',
+            ];
+        }
+
+        $logs = $invoice->apiLogs()
+            ->where('action', 'send')
+            ->whereNotNull('request_payload')
+            ->where('request_payload', '!=', '')
+            ->latest('id')
+            ->get();
+        $payload = null;
+
+        foreach ($logs as $log) {
+            $payload = $this->payloadFromTransmissionLog($log);
+
+            if ($payload) {
+                break;
+            }
+        }
+
+        if (! $payload) {
+            return [
+                'success' => false,
+                'status' => 'missing_payload',
+                'message' => 'No se encontró el payload histórico. El comprobante no será reemitido.',
+            ];
+        }
+
+        if (! $this->payloadMatchesInvoice($invoice, $payload)
+            || ! data_get($payload, 'company.ruc')) {
+            return [
+                'success' => false,
+                'status' => 'payload_mismatch',
+                'message' => 'El payload histórico no coincide con el comprobante. No se recuperó el PDF.',
+            ];
+        }
+
+        try {
+            $this->apisPeru->useCompanyRuc((string) $invoice->company->ruc);
+            $pdf = $this->apisPeru->getInvoicePdf($payload);
+
+            if (! ($pdf['success'] ?? false)) {
+                throw new \RuntimeException($pdf['message'] ?? 'APISPERU no devolvió un PDF válido.');
+            }
+
+            $prefix = $invoice->document_type === 'invoice' ? 'FACTURA' : 'BOLETA';
+            $path = 'invoices/' . $prefix . '_' . $invoice->series . '-' . $invoice->number . '.pdf';
+            $path = $this->artifactService->storeValidInvoicePdf($path, $pdf['data']);
+
+            $updates = ['pdf_path' => $path];
+
+            if ($userId !== null) {
+                $updates['updated_by'] = $userId;
+            }
+
+            $invoice->update($updates);
+
+            return [
+                'success' => true,
+                'status' => 'recovered',
+                'path' => $path,
+                'message' => 'PDF recuperado correctamente sin reemitir el comprobante.',
+            ];
+        } catch (\Throwable $e) {
+            Log::warning('No se pudo recuperar el artefacto PDF del CPE aceptado.', [
+                'invoice_id' => $invoice->id,
+                'message' => $e->getMessage(),
+            ]);
+
+            return [
+                'success' => false,
+                'status' => 'recovery_failed',
+                'message' => 'No se pudo recuperar un PDF válido. El comprobante no fue reemitido.',
+            ];
+        }
     }
 
     /**
@@ -589,8 +701,11 @@ class InvoiceSunatRecoveryService
             $pdf = $this->apisPeru->getInvoicePdf($payload);
 
             if ($pdf['success'] ?? false) {
-                $pdfPath = 'invoices/' . $prefix . '_' . $invoice->series . '-' . $invoice->number . '.pdf';
-                Storage::disk('public')->put($pdfPath, $pdf['data']);
+                $candidatePdfPath = 'invoices/' . $prefix . '_' . $invoice->series . '-' . $invoice->number . '.pdf';
+                $pdfPath = $this->artifactService->storeValidInvoicePdf(
+                    $candidatePdfPath,
+                    $pdf['data']
+                );
             } else {
                 $warnings[] = 'No se pudo obtener el PDF definitivo.';
             }

@@ -12,6 +12,7 @@ use App\Models\PaymentDetail;
 use App\Models\Company;
 
 use App\Services\ApisPeruService;
+use App\Services\InvoiceArtifactService;
 use App\Services\InvoiceSunatRecoveryService;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Auth;
@@ -642,13 +643,15 @@ class InvoiceController extends Controller
                     $invoice->xml_path
                 );
 
-                $pdfExists = $pdfPath &&
-                    Storage::disk('public')->exists($pdfPath);
+                $pdfExists = $pdfPath && Storage::disk('public')->exists($pdfPath);
+                $pdfRecoverable = in_array($invoice->document_type, ['receipt', 'invoice'], true)
+                    && $invoice->sunat_status === 'accepted';
+                $pdfAvailable = $pdfExists || $pdfRecoverable;
 
                 $xmlExists = $xmlPath &&
                     Storage::disk('public')->exists($xmlPath);
 
-                $pdfButton = $pdfExists
+                $pdfButton = $pdfAvailable
                     ? '<a href="' . route('admin.invoices.downloadPdf', $invoice->id) . '" target="_blank" class="btn btn-outline-danger btn-sm" title="PDF" data-toggle="tooltip"><i class="fas fa-file-pdf"></i></a>'
                     : '<button type="button" class="btn btn-outline-secondary btn-sm" title="PDF no disponible" disabled><i class="fas fa-file-pdf"></i></button>';
 
@@ -748,20 +751,46 @@ class InvoiceController extends Controller
         return response()->json($result, $httpCode);
     }
 
-    public function downloadPdf($id)
+    public function downloadPdf(
+        $id,
+        InvoiceArtifactService $artifactService,
+        InvoiceSunatRecoveryService $recoveryService
+    )
     {
         $invoice = Invoice::findOrFail($id);
 
-        $path = $this->resolveInvoiceFilePath($invoice->pdf_path);
+        $path = $artifactService->resolveValidPdfPath($invoice->pdf_path);
+
+        if (! $path) {
+            $recovery = $recoveryService->recoverPdfArtifact($invoice, Auth::id());
+
+            if ($recovery['success'] ?? false) {
+                $invoice->refresh();
+                $path = $artifactService->resolveValidPdfPath($invoice->pdf_path);
+            }
+        }
 
         if (!$path) {
             return redirect()
                 ->back()
-                ->with('error', 'El archivo PDF no está disponible.');
+                ->with('error', $recovery['message'] ?? 'El archivo PDF no está disponible.');
         }
 
+        $prefix = $invoice->document_type === 'invoice' ? 'FACTURA' : 'BOLETA';
+        $filename = preg_replace(
+            '/[^A-Za-z0-9._-]/',
+            '_',
+            $prefix . '_' . $invoice->series . '-' . $invoice->number . '.pdf'
+        );
+
         return response()->file(
-            Storage::disk('public')->path($path)
+            Storage::disk('public')->path($path),
+            [
+                'Content-Type' => 'application/pdf',
+                'Content-Disposition' => 'inline; filename="' . $filename . '"',
+                'X-Content-Type-Options' => 'nosniff',
+                'Cache-Control' => 'private, no-store',
+            ]
         );
     }
 
@@ -1095,7 +1124,11 @@ class InvoiceController extends Controller
     } */
 
 
-    public function generate(Request $request, ApisPeruService $apisPeru)
+    public function generate(
+        Request $request,
+        ApisPeruService $apisPeru,
+        InvoiceArtifactService $artifactService
+    )
     {
         $payload = null;
         $apiLog = null;
@@ -1483,10 +1516,19 @@ class InvoiceController extends Controller
 
                 if ($pdf['success'] ?? false) {
                     $pdfFile = $prefix . '_' . $data['series'] . '-' . $data['number'] . '.pdf';
-                    $pdfPath = 'invoices/' . $pdfFile;
-                    Storage::disk('public')->put($pdfPath, $pdf['data']);
+                    $candidatePdfPath = 'invoices/' . $pdfFile;
+                    $pdfPath = $artifactService->storeValidInvoicePdf(
+                        $candidatePdfPath,
+                        $pdf['data']
+                    );
                 } else {
                     $artifactWarnings[] = 'No se pudo obtener el PDF.';
+                    Log::warning('APISPERU no devolvió un PDF válido para el CPE aceptado.', [
+                        'invoice_id' => $invoice->id,
+                        'http_status' => $pdf['http_status'] ?? null,
+                        'content_type' => $pdf['content_type'] ?? null,
+                        'size' => $pdf['size'] ?? null,
+                    ]);
                 }
             } catch (\Throwable $e) {
                 $artifactWarnings[] = 'No se pudo obtener el PDF.';
